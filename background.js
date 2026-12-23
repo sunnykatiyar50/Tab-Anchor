@@ -1,7 +1,53 @@
 // ============================================================
 // Storage helpers — always read from storage, never cache.
 // Service workers can be killed at any time.
+//
+// lockedTabs  (local)   tabId → lock data. Tab IDs are only valid for the
+//                       current browser session.
+// lockedUrls  (local)   normalized URL → lock data. Lets locks survive a
+//                       browser restart, when every tab gets a new ID.
+// restore     (session) { pending, tabIds, startedAt } for the current startup:
+//                       pending = normalized URL → how many tabs may still
+//                       take that URL's lock back; tabIds = tabs the browser
+//                       created while restoring the session. Only those tabs
+//                       can pick up a lock by URL. storage.session is wiped
+//                       when the browser closes, so outside a restart nothing
+//                       can.
 // ============================================================
+
+// Tabs created this long after startup count as restored by the browser;
+// anything later was opened by the user.
+const RESTORE_WINDOW_MS = 60_000;
+
+// Every read-modify-write of the lock state runs through this queue. Event
+// handlers fire concurrently (closing a window removes all its tabs at once),
+// and without it each handler would overwrite the others' changes.
+let _lockQueue = Promise.resolve();
+function exclusive(fn) {
+  const run = _lockQueue.then(() => fn(), () => fn());
+  _lockQueue = run.catch(() => {});
+  return run;
+}
+
+async function getRestoreState() {
+  try {
+    const { restore } = await chrome.storage.session.get('restore');
+    return restore ?? null;
+  } catch { return null; } // storage.session unavailable
+}
+
+async function setRestoreState(restore) {
+  try { await chrome.storage.session.set({ restore }); } catch {}
+}
+
+// After a tab stops holding `normUrl`, point the persistent URL entry at
+// another tab that still holds it, or drop it when none does. Mutates the
+// objects passed in; the caller saves them.
+function releaseUrl(lockedTabs, lockedUrls, normUrl) {
+  const stillHeld = Object.values(lockedTabs).find(ld => normalizeUrl(ld.lockedUrl) === normUrl);
+  if (stillHeld) lockedUrls[normUrl] = stillHeld;
+  else delete lockedUrls[normUrl];
+}
 
 async function getLockData(tabId) {
   const { lockedTabs = {} } = await chrome.storage.local.get('lockedTabs');
@@ -41,7 +87,8 @@ async function unlockTab(tabId) {
   if (!lockData) return;
   await updateHistoryEntry(lockData.historyId, { unlockedAt: Date.now() });
   delete lockedTabs[String(tabId)];
-  delete lockedUrls[normalizeUrl(lockData.lockedUrl)];
+  // Another tab may hold the same URL — its lock must keep surviving restarts.
+  releaseUrl(lockedTabs, lockedUrls, normalizeUrl(lockData.lockedUrl));
   await chrome.storage.local.set({ lockedTabs, lockedUrls });
   try {
     await chrome.tabs.sendMessage(Number(tabId), { type: 'HIDE_OVERLAY' });
@@ -403,33 +450,65 @@ async function reconcileLockedTabs() {
   // must NOT trust the old lockedTabs keys: doing so makes a tab appear locked to
   // another tab's URL. Discard all tab-ID bindings and rebuild them purely by
   // matching each live tab's actual URL against the persistent lockedUrls index.
-  // lockedUrls is preserved (it's only cleared by an explicit unlock).
-  const { lockedUrls = {} } = await chrome.storage.local.get('lockedUrls');
-  const rebuilt = {};
-  const usedUrls = new Set();
+  const { lockedTabs = {}, lockedUrls = {} } = await chrome.storage.local.get(['lockedTabs', 'lockedUrls']);
 
+  // How many tabs held each URL when the browser last ran: exactly that many
+  // restored tabs may take the lock back. A tab that merely shows the same URL
+  // (one that was never locked) stays unlocked.
+  const pending = {};
+  for (const ld of Object.values(lockedTabs)) {
+    const normUrl = normalizeUrl(ld.lockedUrl);
+    if (lockedUrls[normUrl]) pending[normUrl] = (pending[normUrl] ?? 0) + 1;
+  }
+  // A URL whose tab wasn't restored last session keeps one slot.
+  for (const normUrl of Object.keys(lockedUrls)) pending[normUrl] ??= 1;
+
+  const startedAt = Date.now();
+  const rebuilt = {};
+  const tabIds = [];
   const tabs = await chrome.tabs.query({});
   for (const tab of tabs) {
-    if (!tab.id || !tab.url) continue;            // unloaded/discarded tabs recover later via GET_LOCK_STATUS
-    const normUrl = normalizeUrl(tab.url);
-    if (usedUrls.has(normUrl)) continue;          // bind at most one tab per locked URL
-    const stored = lockedUrls[normUrl];
-    if (!stored) continue;
-
-    // Fresh history entry — the prior session's entry is already closed.
-    const historyId = await addHistoryEntry({
-      url: stored.lockedUrl,
-      mode: stored.mode,
-      pageTitle: stored.pageTitle ?? null,
-      groupInfo: stored.groupInfo ?? null,
-    });
-    rebuilt[String(tab.id)] = { ...stored, historyId, attemptedUrl: null, showCloseWarning: false };
-    usedUrls.add(normUrl);
+    if (tab.id == null) continue;
+    tabIds.push(tab.id);
+    const url = tab.url || tab.pendingUrl;
+    if (!url) continue; // not known yet — recovered on page load instead
+    const normUrl = normalizeUrl(url);
+    if (!(pending[normUrl] > 0)) continue;
+    rebuilt[String(tab.id)] = await adoptStoredLock(lockedUrls[normUrl]);
+    pending[normUrl]--;
   }
 
-  // Replace stale tab-ID bindings wholesale. Any tab not covered here (URL not
-  // yet known at startup) is rebound later by recoverLockByUrl on page load.
+  // Replace stale tab-ID bindings wholesale. Tabs not covered here (lazy-loaded
+  // on restore) take their slot later through recoverLockByUrl.
   await chrome.storage.local.set({ lockedTabs: rebuilt });
+  await setRestoreState({
+    pending: Object.fromEntries(Object.entries(pending).filter(([, n]) => n > 0)),
+    tabIds,
+    startedAt,
+  });
+}
+
+// Session restore can keep creating tabs after onStartup; those count too.
+chrome.tabs.onCreated.addListener((tab) => exclusive(async () => {
+  const restore = await getRestoreState();
+  if (!restore || Date.now() - restore.startedAt > RESTORE_WINDOW_MS) return;
+  if (restore.tabIds.includes(tab.id)) return;
+  restore.tabIds.push(tab.id);
+  await setRestoreState(restore);
+}));
+
+// Lock data for a tab taking over a stored lock, with a fresh history entry
+// (the stored one belongs to the previous session's tab).
+async function adoptStoredLock(stored) {
+  const historyId = await addHistoryEntry({
+    url: stored.lockedUrl,
+    mode: stored.mode,
+    pageTitle: stored.pageTitle ?? null,
+    groupInfo: stored.groupInfo ?? null,
+  });
+  // Clear transient flags — the tab is sitting at its locked URL, so there's
+  // no pending navigation or close warning.
+  return { ...stored, historyId, attemptedUrl: null, showCloseWarning: false };
 }
 
 async function updateAllTabIcons() {
@@ -440,55 +519,109 @@ async function updateAllTabIcons() {
 }
 
 // ============================================================
-// URL-based lock recovery — the reliable rematch path.
+// URL-based lock recovery after a browser restart.
 //
-// onStartup/reconcile can't be trusted to see restored tabs' final URLs
-// (Chrome lazy-loads/discards restored tabs, so chrome.tabs.query returns
-// incomplete URLs at startup). Instead, recover when the content script
-// asks for status on page load — at that point the tab's real URL is known.
-//
-// Given a tabId and its actual URL, if that URL has a persistent lock in
-// lockedUrls and isn't already held by another *live* tab, bind the lock to
-// this tab with a fresh history entry. Returns the lock data, or null.
+// reconcileLockedTabs can't see every restored tab's URL (Chrome lazy-loads
+// restored tabs), so a restored tab also claims its lock when its page loads.
+// It may only do so while the URL still has a restore slot from this
+// startup: a lock never moves to another tab just because it shows the
+// same URL while the browser is running.
 // ============================================================
 
 async function recoverLockByUrl(tabId, url) {
   if (tabId == null || !url) return null;
   const normUrl = normalizeUrl(url);
-  const { lockedUrls = {}, lockedTabs = {} } = await chrome.storage.local.get(['lockedUrls', 'lockedTabs']);
+  const restore = await getRestoreState();
+  if (!restore || !restore.tabIds.includes(tabId)) return null; // opened by the user
+  if (!(restore.pending[normUrl] > 0)) return null;
+
+  const { lockedUrls = {} } = await chrome.storage.local.get('lockedUrls');
   const stored = lockedUrls[normUrl];
-  if (!stored) return null;
+  if (!stored) return null; // unlocked meanwhile
 
-  // Don't steal the lock if another tab already holds this URL and still exists
-  // (e.g. the user deliberately opened a second tab to the same locked URL).
-  for (const [otherIdStr, ld] of Object.entries(lockedTabs)) {
-    if (Number(otherIdStr) === tabId) continue;
-    if (normalizeUrl(ld.lockedUrl) !== normUrl) continue;
-    const stillAlive = await chrome.tabs.get(Number(otherIdStr)).then(() => true).catch(() => false);
-    if (stillAlive) return null;
-  }
-
-  // Re-check just before writing: the other recovery path (GET_LOCK_STATUS vs
-  // onUpdated) may have bound this tab during our awaits above. If so, reuse it
-  // instead of creating a second history entry.
+  // GET_LOCK_STATUS and onUpdated both call this; whichever ran first wins.
   const existing = await getLockData(tabId);
   if (existing) return existing;
 
-  // Adopt: bind this URL's lock to the current tab. Fresh history entry so we
-  // don't overwrite the prior session's already-closed record.
-  const historyId = await addHistoryEntry({
-    url: stored.lockedUrl,
-    mode: stored.mode,
-    pageTitle: stored.pageTitle ?? null,
-    groupInfo: stored.groupInfo ?? null,
-  });
-  // Clear transient flags from the stored snapshot — the recovered tab is
-  // sitting at its locked URL, so there's no pending navigation or close warning.
-  const recovered = { ...stored, historyId, attemptedUrl: null, showCloseWarning: false };
+  const recovered = await adoptStoredLock(stored);
+  restore.pending[normUrl]--;
+  if (restore.pending[normUrl] <= 0) delete restore.pending[normUrl];
+  await setRestoreState(restore);
   await setLockData(tabId, recovered);
   await updateToolbarIcon(tabId);
   await updateContextMenuTitles(tabId);
   return recovered;
+}
+
+// ============================================================
+// Hard-lock navigation handling — shared by the content-script
+// click interception and the onUpdated fallback.
+// ============================================================
+
+async function getLinkBehavior() {
+  const { settings = {} } = await chrome.storage.local.get('settings');
+  return settings.linkBehavior ?? 'block';
+}
+
+// tabId → { url, at } of the last navigation we intercepted. A redirect chain
+// (or a click caught by both paths) must not open the same link twice.
+const _recentIntercepts = new Map();
+
+function isDuplicateIntercept(tabId, url) {
+  const prev = _recentIntercepts.get(tabId);
+  const now = Date.now();
+  _recentIntercepts.set(tabId, { url, at: now });
+  return !!prev && prev.url === url && now - prev.at < 2000;
+}
+
+// `tab` is the locked tab. `alreadyNavigating` is true when the tab has
+// already started leaving its pinned URL (onUpdated fallback) and must be sent
+// back; false when the content script cancelled the click before it navigated.
+async function handleLockedNavigation(tab, url, lockData, { alreadyNavigating }) {
+  const tabId = tab.id;
+  const linkBehavior = await getLinkBehavior();
+
+  if (alreadyNavigating) {
+    chrome.tabs.update(tabId, { url: lockData.lockedUrl }).catch(() => {});
+  }
+
+  if (linkBehavior === 'block') {
+    // Record the attempted URL (powers "Unlock & Go") and show the banner.
+    await setAttemptedUrl(tabId, url);
+    try {
+      await chrome.tabs.sendMessage(tabId, { type: 'SHOW_WARNING', attemptedUrl: url, lockedUrl: lockData.lockedUrl });
+    } catch { /* page is mid-navigation — Phase 2 / GET_LOCK_STATUS will show it */ }
+    return;
+  }
+
+  await openLinkInNewTab(tab, url, lockData, linkBehavior);
+}
+
+async function openLinkInNewTab(sourceTab, url, lockData, linkBehavior) {
+  let newTab;
+  try {
+    newTab = await chrome.tabs.create({
+      url,
+      windowId: sourceTab.windowId,
+      index: sourceTab.index + 1,
+      openerTabId: sourceTab.id,
+    });
+  } catch { return; }
+
+  if (!chrome.tabGroups) return;
+  const NONE = chrome.tabGroups.TAB_GROUP_ID_NONE;
+  // Prefer the live group of the tab over the stored one.
+  const groupId = sourceTab.groupId ?? lockData.groupId ?? NONE;
+  try {
+    if (linkBehavior === 'new-tab-same-group') {
+      if (groupId !== NONE && newTab.groupId !== groupId) {
+        await chrome.tabs.group({ tabIds: [newTab.id], groupId });
+      }
+    } else if (newTab.groupId != null && newTab.groupId !== NONE) {
+      // Inserting next to a grouped tab can auto-join that group — honour "no group".
+      await chrome.tabs.ungroup(newTab.id);
+    }
+  } catch { /* group gone or API unsupported */ }
 }
 
 // ============================================================
@@ -504,12 +637,12 @@ chrome.runtime.onInstalled.addListener(async () => {
 chrome.runtime.onStartup.addListener(async () => {
   setupContextMenus();
   await setDefaultIcon();
-  await reconcileLockedTabs();
+  await exclusive(reconcileLockedTabs);
   await updateAllTabIcons();
 });
 
 // Icon click cycles: unlocked → soft lock → hard lock → unlocked
-chrome.action.onClicked.addListener(async (tab) => {
+chrome.action.onClicked.addListener((tab) => exclusive(async () => {
   if (!isLockableUrl(tab.url)) return;
   const lockData = await getLockData(tab.id);
   console.log('[TabAnchor] icon click, mode=', lockData?.mode ?? 'none');
@@ -532,10 +665,10 @@ chrome.action.onClicked.addListener(async (tab) => {
   await updateToolbarIcon(tab.id);
   await notifyFaviconState(tab.id);
   await updateContextMenuTitles(tab.id);
-});
+}));
 
 // Right-click tab strip menu
-chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+chrome.contextMenus.onClicked.addListener((info, tab) => exclusive(async () => {
   if (info.menuItemId === 'openHistory') {
     chrome.runtime.openOptionsPage();
     return;
@@ -587,7 +720,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     }
     await updateContextMenuTitles(tab.id);
   }
-});
+}));
 
 // Update toolbar icon and menu titles whenever the active tab changes
 chrome.tabs.onActivated.addListener(async ({ tabId }) => {
@@ -596,7 +729,7 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
 });
 
 // Navigation interception — the core of the extension
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => exclusive(async () => {
   // Sync group membership whenever a locked tab is moved in/out of a group
   if (chrome.tabGroups && 'groupId' in changeInfo) {
     const lockData = await getLockData(tabId);
@@ -613,52 +746,24 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     }
   }
 
-  // Phase 1 — URL is changing: intercept if the tab is hard-locked
+  // Phase 1 — URL is changing: intercept if the tab is hard-locked.
+  // This is the FALLBACK path. Link clicks are normally caught earlier by the
+  // content script (LOCKED_LINK_CLICK), before the tab navigates at all. By the
+  // time onUpdated reports a new URL the navigation has already started, so the
+  // only remedy here is to send the tab back to its pinned URL — which reloads it.
+  // It still catches what the content script can't: form posts, scripted
+  // location changes, typed URLs, history.pushState in SPAs.
   if (changeInfo.url) {
     const lockData = await getLockData(tabId);
     if (!lockData) return;
     // Allow navigation if the URL (ignoring hash) matches the lock target
     if (normalizeUrl(changeInfo.url) === normalizeUrl(lockData.lockedUrl)) return;
-    console.log('[TabAnchor] Phase1 intercept', { tabId, mode: lockData.mode, url: changeInfo.url });
-    if (lockData.mode === 'hard') {
-      const { settings = {} } = await chrome.storage.local.get('settings');
-      const linkBehavior = settings.linkBehavior ?? 'block';
-
-      if (linkBehavior === 'block') {
-        // Redirect the locked tab back to its pinned URL
-        chrome.tabs.update(tabId, { url: lockData.lockedUrl }).catch(() => {});
-        // Record the attempted URL and show warning banner
-        await setAttemptedUrl(tabId, changeInfo.url);
-        try {
-          await chrome.tabs.sendMessage(tabId, {
-            type: 'SHOW_WARNING',
-            attemptedUrl: changeInfo.url,
-            lockedUrl: lockData.lockedUrl
-          });
-          console.log('[TabAnchor] Phase1 SHOW_WARNING sent');
-        } catch (e) {
-          console.log('[TabAnchor] Phase1 SHOW_WARNING failed (will rely on Phase2/onLoad)', e?.message);
-        }
-      } else {
-        // Open the link in a new tab instead of blocking
-        try {
-          const newTab = await chrome.tabs.create({
-            url: changeInfo.url,
-            windowId: tab.windowId,
-            index: tab.index + 1,
-          });
-          if (
-            linkBehavior === 'new-tab-same-group' &&
-            chrome.tabGroups &&
-            lockData.groupId != null &&
-            lockData.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE
-          ) {
-            try { await chrome.tabs.group({ tabIds: [newTab.id], groupId: lockData.groupId }); } catch {}
-          }
-        } catch {}
-      }
-    }
     // Soft lock: allow navigation freely — chip is updated in Phase 2
+    if (lockData.mode !== 'hard') return;
+    // Redirect chains can report several URLs for one navigation — handle once.
+    if (isDuplicateIntercept(tabId, changeInfo.url)) return;
+    console.log('[TabAnchor] Phase1 intercept', { tabId, url: changeInfo.url });
+    await handleLockedNavigation(tab, changeInfo.url, lockData, { alreadyNavigating: true });
     return;
   }
 
@@ -711,21 +816,59 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       } catch {}
     }
   }
-});
+}));
+
+// When a window with locked tabs closes, wait this long before deciding it
+// was only that window (lock released) and not the whole browser quitting
+// (lock kept for restore). On quit the worker is torn down before the timer
+// fires, which leaves the lock in place — the safe outcome.
+const WINDOW_CLOSE_GRACE_MS = 1500;
+
+// The window holding these locks was closed while the browser kept running:
+// the tabs are gone for good, so release their URLs. Without this, the next
+// tab opened at such a URL would come back locked after a restart.
+async function releaseClosedWindowLocks(closedLocks) {
+  let windows = [];
+  try { windows = await chrome.windows.getAll({ windowTypes: ['normal'] }); } catch {}
+  if (windows.length === 0) return; // browser is shutting down — keep for restore
+
+  await exclusive(async () => {
+    const { lockedTabs = {}, lockedUrls = {} } = await chrome.storage.local.get(['lockedTabs', 'lockedUrls']);
+    for (const ld of closedLocks) {
+      await updateHistoryEntry(ld.historyId, { unlockedAt: Date.now() });
+      releaseUrl(lockedTabs, lockedUrls, normalizeUrl(ld.lockedUrl));
+    }
+    await chrome.storage.local.set({ lockedUrls });
+  });
+}
+
+let _closedWindowLocks = [];
+let _closedWindowTimer = null;
 
 // When a tab is closed, clean up state.
 // For locked tabs (hard or soft), reopen the tab at the pinned URL (unless the whole window is closing).
-chrome.tabs.onRemoved.addListener(async (tabId, removeInfo) => {
+chrome.tabs.onRemoved.addListener((tabId, removeInfo) => exclusive(async () => {
+  _recentIntercepts.delete(tabId);
   const { lockedTabs = {} } = await chrome.storage.local.get('lockedTabs');
   const lockData = lockedTabs[String(tabId)];
   if (!lockData) return;
 
   delete lockedTabs[String(tabId)];
   await chrome.storage.local.set({ lockedTabs });
-  // lockedUrls is intentionally left intact — it is the persistent index that
-  // survives browser restarts and is only cleared by an explicit unlock.
+  // lockedUrls stays for now: the tab is either reopened below (closing one
+  // tab), or its window closed and releaseClosedWindowLocks decides.
 
-  if (removeInfo.isWindowClosing) return;
+  if (removeInfo.isWindowClosing) {
+    // Batch every tab of the closing window into one deferred check.
+    _closedWindowLocks.push(lockData);
+    clearTimeout(_closedWindowTimer);
+    _closedWindowTimer = setTimeout(() => {
+      const batch = _closedWindowLocks;
+      _closedWindowLocks = [];
+      releaseClosedWindowLocks(batch).catch(() => {});
+    }, WINDOW_CLOSE_GRACE_MS);
+    return;
+  }
 
   try {
     const newTab = await chrome.tabs.create({ url: lockData.lockedUrl, windowId: removeInfo.windowId });
@@ -760,14 +903,19 @@ chrome.tabs.onRemoved.addListener(async (tabId, removeInfo) => {
     await updateToolbarIcon(newTab.id);
     await updateContextMenuTitles(newTab.id);
   } catch { /* window may have already closed */ }
-});
+}));
 
 // ============================================================
 // Message handler — from content.js
 // ============================================================
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  handleMessage(msg, sender)
+  // Favicon compositing only reads lock state and can be slow (network fetch),
+  // so it skips the queue; everything else may write and goes through it.
+  const run = msg.type === 'GET_FAVICON_DATA'
+    ? handleMessage(msg, sender)
+    : exclusive(() => handleMessage(msg, sender));
+  run
     .then(sendResponse)
     .catch(() => sendResponse({ error: true }));
   return true; // keep message channel open for async response
@@ -804,6 +952,16 @@ async function handleMessage(msg, sender) {
       await updateToolbarIcon(senderTabId);
       await updateContextMenuTitles(senderTabId);
       if (target) chrome.tabs.update(senderTabId, { url: target });
+      return { ok: true };
+    }
+
+    case 'LOCKED_LINK_CLICK': {
+      // The content script already cancelled the click, so the tab never left
+      // its pinned URL — no redirect (and no reload) needed.
+      const lockData = await getLockData(senderTabId);
+      if (!lockData || lockData.mode !== 'hard' || !msg.url || !sender.tab) return { ok: false };
+      if (isDuplicateIntercept(senderTabId, msg.url)) return { ok: true };
+      await handleLockedNavigation(sender.tab, msg.url, lockData, { alreadyNavigating: false });
       return { ok: true };
     }
 

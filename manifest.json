@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Tab Anchor",
-  "version": "1.0.2",
+  "version": "1.0.9",
   "description": "Anchor tabs to their URL, rename them, and protect them from accidental navigation or closing.",
   "permissions": [
     "tabs",

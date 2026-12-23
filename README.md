@@ -174,6 +174,8 @@ Hash fragment changes (`#section`, `#top`, etc.) are intentionally permitted —
 
 Lock state is stored in `chrome.storage.local`. When the browser is restarted, all previously locked tabs that are still open are automatically re-locked, their toolbar icons updated, and their favicon badges re-applied.
 
+Locks are matched to restored tabs by URL, and only during the restart: a lock never moves to another tab just because that tab shows the same URL. If two tabs had the same URL and only one was locked, exactly one comes back locked.
+
 ---
 
 ## 📖 Usage reference
