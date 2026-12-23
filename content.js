@@ -45,6 +45,11 @@ async function initTabAnchor() {
     }
   });
 
+  // Hard lock: cancel link clicks before the tab navigates (capture phase on
+  // window runs ahead of page and SPA-router handlers). Without this the tab
+  // starts loading the link and the background can only reload it back.
+  window.addEventListener('click', onLockedLinkClick, true);
+
   // Now check whether this tab is locked on page load and restore overlay/favicon.
   checkLockStatusOnLoad();
 
@@ -95,6 +100,7 @@ async function checkLockStatusOnLoad() {
   try {
     const res = await chrome.runtime.sendMessage({ type: 'GET_LOCK_STATUS', url: window.location.href });
     console.log('[TabAnchor] checkLockStatusOnLoad response', res);
+    _lockState = res?.locked ? { mode: res.mode, lockedUrl: res.lockedUrl } : { mode: null, lockedUrl: null };
     if (!res?.locked) {
       removeWarningOverlay();
       hideSoftLockChip();
@@ -128,6 +134,43 @@ async function checkLockStatusOnLoad() {
 
 function normalizeUrlSimple(url) {
   try { const u = new URL(url); u.hash = ''; return u.href; } catch { return url; }
+}
+
+// ============================================================
+// Hard-lock link interception
+// ============================================================
+
+// Mirrors this tab's lock; refreshed by checkLockStatusOnLoad on load and on
+// every lockedTabs change, so it is current by the time the user can click.
+let _lockState = { mode: null, lockedUrl: null };
+
+function onLockedLinkClick(e) {
+  if (_lockState.mode !== 'hard') return;
+  if (e.defaultPrevented) return;
+  // Modified/middle clicks already open a new tab or window natively.
+  if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+  // Extension reloaded/updated: we can't reach the background, so don't
+  // swallow the click and leave a dead link — let the onUpdated fallback act.
+  if (!chrome.runtime?.id) return;
+
+  const link = e.composedPath().find(
+    n => n instanceof HTMLAnchorElement || n instanceof HTMLAreaElement
+  );
+  if (!link || !link.href || link.hasAttribute('download')) return;
+
+  // target="_blank" (or a named window) opens elsewhere and leaves this tab alone.
+  const target = (link.getAttribute('target') || '').trim().toLowerCase();
+  if (target && !['_self', '_top', '_parent'].includes(target)) return;
+
+  let url;
+  try { url = new URL(link.href, location.href); } catch { return; }
+  if (!/^(https?|file):$/.test(url.protocol)) return; // javascript:, mailto:, etc.
+  // In-page anchors on the pinned page are allowed.
+  if (normalizeUrlSimple(url.href) === normalizeUrlSimple(_lockState.lockedUrl)) return;
+
+  e.preventDefault();
+  e.stopImmediatePropagation(); // keep SPA routers from pushState-navigating
+  chrome.runtime.sendMessage({ type: 'LOCKED_LINK_CLICK', url: url.href }).catch(() => {});
 }
 
 // ============================================================
@@ -191,7 +234,12 @@ function showWarningOverlay(attemptedUrl, lockedUrl) {
   overlay.appendChild(banner);
   document.body.appendChild(overlay);
 
-  _warningTimer = setTimeout(removeWarningOverlay, 5000);
+  // Auto-dismiss also clears the stored attempt, otherwise the banner would
+  // come back on every reload of the pinned page.
+  _warningTimer = setTimeout(() => {
+    removeWarningOverlay();
+    try { chrome.runtime.sendMessage({ type: 'DISMISS_WARNING' }).catch(() => {}); } catch {}
+  }, 5000);
 
   overlay.querySelector('#tl-stay').addEventListener('click', async () => {
     try { await chrome.runtime.sendMessage({ type: 'DISMISS_WARNING' }); } catch {}
@@ -479,16 +527,4 @@ function showRenameDialog() {
   });
   // Close on backdrop click
   el.addEventListener('click', e => { if (e.target === el) close(); });
-}
-
-// ============================================================
-// Utility
-// ============================================================
-
-function escapeHtml(str) {
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }
